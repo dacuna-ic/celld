@@ -2681,6 +2681,11 @@ pub struct InFlight {
     /// Ops this request is waiting on, so a completion can be attributed to
     /// the request whose context must be current while its continuation runs.
     ops: std::collections::HashSet<u64>,
+    /// Subset of `ops` backing a pending `__ws_next` call. A Worker socket
+    /// lives and dies with its `IoContext`, not with the handler's promise,
+    /// so while one of these is outstanding `keeps_native_ops` must say yes
+    /// even after the handler has answered and there is no `waitUntil`.
+    websocket_ops: std::collections::HashSet<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -2962,9 +2967,11 @@ impl InFlight {
     /// Whether a native operation can still resume JavaScript for this event.
     ///
     /// A detached reply gate is host work. It cannot keep handler operations
-    /// alive after the handler ends, but explicit `waitUntil` work can.
+    /// alive after the handler ends, but explicit `waitUntil` work can — and
+    /// so can a Worker socket still being pumped via `__ws_next`: it lives
+    /// and dies with its `IoContext`, independent of the handler's promise.
     pub(crate) fn keeps_native_ops(&self) -> bool {
-        self.reply.is_some() || self.background.is_some()
+        self.reply.is_some() || self.background.is_some() || !self.websocket_ops.is_empty()
     }
 
     /// Whether a client can still disconnect from this request. A request
@@ -2985,6 +2992,7 @@ impl InFlight {
     /// isolate lives. A request that drives itself has to purge them on its
     /// own way out.
     pub fn abandon(&mut self) {
+        self.websocket_ops.clear();
         if self.ops.is_empty() {
             return;
         }
@@ -3335,6 +3343,9 @@ fn adopt(entry: &mut InFlight) -> Vec<Op> {
     let spawns = asyncrt::drain_spawns();
     for (id, _) in &spawns {
         entry.ops.insert(*id);
+        if websocket::take_ws_next_op(*id) {
+            entry.websocket_ops.insert(*id);
+        }
     }
     spawns
 }
@@ -3417,6 +3428,7 @@ fn begin<'s>(
                 gated_reply: None,
                 background: None,
                 ops: std::collections::HashSet::new(),
+                websocket_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -3485,6 +3497,7 @@ fn begin_entrypoint_rpc(
                 gated_reply: None,
                 background: None,
                 ops: std::collections::HashSet::new(),
+                websocket_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -3715,6 +3728,7 @@ fn begin_queue(
                 gated_reply: None,
                 background: None,
                 ops: std::collections::HashSet::new(),
+                websocket_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -3868,6 +3882,7 @@ fn start_cell_event<'s>(
                 gated_reply: None,
                 background: None,
                 ops: std::collections::HashSet::new(),
+                websocket_ops: std::collections::HashSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -3906,6 +3921,7 @@ fn start_cell_event<'s>(
                     gated_reply,
                     background,
                     ops: std::collections::HashSet::new(),
+                    websocket_ops: std::collections::HashSet::new(),
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -4228,6 +4244,7 @@ fn deliver(
     res: Result<asyncrt::OpOut, String>,
 ) {
     entry.ops.remove(&op);
+    entry.websocket_ops.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
     tc.perform_microtask_checkpoint();

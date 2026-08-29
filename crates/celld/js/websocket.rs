@@ -98,6 +98,30 @@ pub fn ws_pull_register(id: u64, rx: WsPullReceiver) {
         .insert(id, Arc::new(tokio::sync::Mutex::new(rx)));
 }
 
+/// Async op ids currently backing a pending `__ws_next` call, keyed by the
+/// op id `asyncrt::enqueue` returned (not the wsId). A Worker socket lives
+/// and dies with its `IoContext` — see the `WsPull` doc comment — so while
+/// one of these ops is outstanding the request's native ops must stay alive
+/// across turns even after the handler has answered. `InFlight::adopt`
+/// consults this to tag freshly spawned ops; `InFlight::keeps_native_ops`
+/// reads the tag it leaves behind.
+static WS_NEXT_OPS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn ws_next_ops() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    &WS_NEXT_OPS
+}
+
+/// Record that `async_id` is a pending `__ws_next` op.
+pub(super) fn mark_ws_next_op(async_id: u64) {
+    ws_next_ops().lock().unwrap().insert(async_id);
+}
+
+/// Consume the tag for `async_id`, if it was a pending `__ws_next` op.
+pub(super) fn take_ws_next_op(async_id: u64) -> bool {
+    ws_next_ops().lock().unwrap().remove(&async_id)
+}
+
 pub fn ws_pull_unregister(id: u64) {
     ws_pull().lock().unwrap().remove(&id);
 }
@@ -856,6 +880,7 @@ pub(super) fn op_ws_next(
             .unwrap_or_else(|| WsPull::Close(1006, String::new(), false))
             .encode())
     });
+    mark_ws_next_op(async_id);
     rv.set(promise_for(scope, async_id));
 }
 
